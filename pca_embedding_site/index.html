@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISI distribution embedding</title>
+<meta name="claude:search" content="Interactive 3D scatter of electrode ISI distributions embedded by PCA of their quantile functions (classical MDS of the 2-Wasserstein distance). Buttons step from electrodes to well means to run means, and draw QC ellipsoids for a new well or a new run. Colored by run, with shades for wells; rotate and zoom with the mouse.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* ---- theme ---- */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#121417);--ink:light-dark(#1a1a1a,#ececec);--mut:light-dark(#6b6b6b,#a3a3a3);--line:light-dark(#e2e2e2,#2c3036);--btn:light-dark(#f3f3f3,#1d2126);--on:light-dark(#1a1a1a,#ececec);--onink:light-dark(#ffffff,#121417)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.45 Inter,system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
+header{padding:12px 16px 8px;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;border-bottom:1px solid var(--line)}
+h1{font-size:20px;line-height:1.1;margin:0 12px 0 0;font-weight:600}
+.grp{display:flex;flex-wrap:wrap;gap:6px}
+button{font:inherit;font-size:14px;min-height:38px;padding:6px 12px;border:1px solid var(--line);background:var(--btn);color:var(--ink);border-radius:8px;cursor:pointer}
+button[aria-pressed=true]{background:var(--on);color:var(--onink);border-color:var(--on)}
+button:focus-visible{outline:2px solid #2f6db3;outline-offset:2px}
+.sep{width:1px;align-self:stretch;background:var(--line)}
+main{position:relative;flex:1}
+#view{position:absolute;inset:0}
+#legend{position:absolute;left:16px;top:12px;display:flex;flex-direction:column;gap:4px;font-size:13px;pointer-events:none}
+#legend span{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:7px;vertical-align:-1px}
+#note{position:absolute;left:16px;right:16px;bottom:10px;font-size:13px;color:var(--mut);pointer-events:none}
+.ax{position:absolute;font-size:13px;color:var(--mut);pointer-events:none;white-space:nowrap;transform:translate(-50%,-50%)}
+#status{position:absolute;inset:0;display:grid;place-items:center;color:var(--mut)}
+</style>
+</head>
+<body>
+<header>
+  <h1>ISI distribution embedding</h1>
+  <div class="grp" id="ages" role="group" aria-label="Age">
+    <button id="age-early" data-age="early">Early</button>
+    <button id="age-mid" data-age="mid">Mid</button>
+    <button id="age-late" data-age="late">Late</button>
+  </div>
+  <div class="sep"></div>
+  <div class="grp" id="modes" role="group" aria-label="View">
+    <button id="m-elec" data-mode="elec">Electrodes</button>
+    <button id="m-well" data-mode="well">Well means</button>
+    <button id="m-run" data-mode="run">Run means</button>
+    <button id="m-qcwell" data-mode="qcwell">QC: well</button>
+    <button id="m-qcrun" data-mode="qcrun">QC: run</button>
+  </div>
+</header>
+<main>
+  <div id="view"></div>
+  <div id="legend"></div>
+  <div id="axlabels"></div>
+  <div id="note"></div>
+  <div id="status">Loading…</div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+{
+/* ---- colours: same run palette as the matplotlib figures (tab10, runs 22, 23, 24, 42, 43, 45, AR) ---- */
+const RUNCOL = {'22':'#1f77b4','23':'#ff7f0e','24':'#2ca02c','42':'#d62728','43':'#9467bd','45':'#8c564b','AR':'#e377c2'};
+const GRAY = new THREE.Color('#9a9a9a');
+const SHADE = [-0.42,-0.26,-0.1,0.06,0.22,0.38];          // well 1..6: darker -> lighter shade of the run colour
+function wellColor(run, w){ const c = new THREE.Color(RUNCOL[run]); const t = SHADE[(w-1)%6]; return t<0 ? c.lerp(new THREE.Color('#000'), -t) : c.lerp(new THREE.Color('#fff'), t); }
+
+/* ---- view states: what each layer looks like in each mode ---- */
+// a = opacity, g = 0 own colour .. 1 gray
+const MODES = {
+  elec:   {elec:{a:.85,g:0}, well:{a:0,g:0},   run:{a:0,g:0}, ell:null},
+  well:   {elec:{a:.10,g:1}, well:{a:1,g:0},   run:{a:0,g:0}, ell:null},
+  run:    {elec:{a:.10,g:1}, well:{a:.22,g:0}, run:{a:1,g:0}, ell:null},
+  qcwell: {elec:{a:.08,g:1}, well:{a:1,g:0},   run:{a:0,g:0}, ell:'qc_well'},
+  qcrun:  {elec:{a:.08,g:1}, well:{a:.18,g:0}, run:{a:1,g:0}, ell:'qc_run'}
+};
+const NOTES = {
+  elec:  d => `${d.electrodes.x.length/3} electrodes (≥30 ISIs), each one empirical ISI distribution, colored by run, shades by well.`,
+  well:  d => `Well means: average of a well's electrodes = embedding of its barycenter. Wells with ≥${d.min_e} electrodes (${d.wells.filter(w=>w.used).length} of ${d.wells.length}).`,
+  run:   d => `Run means: average of the run's well means (equal weight per well).`,
+  qcwell:d => `QC well: ${Math.round(d.level*100)}% region for a new well from a new run, k = ${d.qc_well.k.toFixed(2)} (bootstrap; χ²₃ would give 7.81).`,
+  qcrun: d => `QC run: ${Math.round(d.level*100)}% region for the mean of a new run with ${d.b_new} wells, k = ${d.qc_run.k.toFixed(2)} (bootstrap).`
+};
+
+/* ---- three.js scene ---- */
+const view = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); view.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, 0.001, 100);
+const controls = new THREE.OrbitControls(camera, renderer.domElement); controls.enableDamping = true;
+
+const VS = `attribute vec3 color; uniform float uSize; uniform float uPR; varying vec3 vC;
+  void main(){ vC = color; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); gl_PointSize = uSize * uPR; }`;
+const FS = `uniform float uA; uniform float uG; uniform vec3 uGray; uniform float uRing; varying vec3 vC;
+  void main(){ vec2 p = gl_PointCoord - 0.5; float r = length(p); if(r > 0.5) discard;
+    vec3 c = mix(vC, uGray, uG); if(uRing > 0.0 && r > 0.5 - uRing) c = mix(c, vec3(0.08), 0.75);
+    gl_FragColor = vec4(c, uA); }`;
+function layer(pos, col, size, ring, order){
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos,3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col,3));
+  const m = new THREE.ShaderMaterial({vertexShader:VS, fragmentShader:FS, transparent:true, depthWrite:false,
+    uniforms:{uSize:{value:size}, uPR:{value:renderer.getPixelRatio()}, uA:{value:0}, uG:{value:0}, uGray:{value:GRAY}, uRing:{value:ring}}});
+  const p = new THREE.Points(g, m); p.renderOrder = order; scene.add(p); return p;
+}
+function ellipsoid(e){
+  const grp = new THREE.Group();
+  const geo = new THREE.SphereGeometry(1, 48, 24);
+  const fill = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({color:0x2f6db3, transparent:true, opacity:.10, depthWrite:false}));
+  const wire = new THREE.LineSegments(new THREE.WireframeGeometry(new THREE.SphereGeometry(1, 24, 12)), new THREE.LineBasicMaterial({color:0x2f6db3, transparent:true, opacity:.35}));
+  grp.add(fill, wire); grp.renderOrder = 3;
+  const [a0,a1,a2] = e.axes.map(v => new THREE.Vector3(...v));
+  const M = new THREE.Matrix4().makeBasis(a0,a1,a2); grp.quaternion.setFromRotationMatrix(M);
+  grp.position.set(...e.center); grp.userData.semi = e.semi; grp.scale.setScalar(1e-4); scene.add(grp); return grp;
+}
+
+/* ---- state ---- */
+let D = null, L = {}, mode = 'elec', age = 'late', cache = {}, tween = null, axLines = null;
+const axlab = document.getElementById('axlabels');
+
+function build(d){
+  for (const k in L) { if (L[k]) scene.remove(L[k]); } L = {};
+  if (axLines) scene.remove(axLines);
+  const runs = d.runs;
+  // electrodes
+  const ex = d.electrodes.x, ew = d.electrodes.well, ec = new Float32Array(ew.length*3);
+  const wc = d.wells.map(w => wellColor(runs[w.run], w.well));
+  ew.forEach((w,i) => { ec[3*i]=wc[w].r; ec[3*i+1]=wc[w].g; ec[3*i+2]=wc[w].b; });
+  const n = ew.length, esize = n > 10000 ? 2.6 : n > 3000 ? 3.2 : 4.5;
+  L.elec = layer(ex, ec, esize, 0, 0);
+  // wells (used only)
+  const uw = d.wells.filter(w => w.used);
+  L.well = layer(uw.flatMap(w => w.x), uw.flatMap(w => { const c = wellColor(runs[w.run], w.well); return [c.r,c.g,c.b]; }), 13, .09, 1);
+  // runs
+  L.run = layer(d.run_points.flatMap(r => r.x), d.run_points.flatMap(r => { const c = new THREE.Color(RUNCOL[runs[r.run]]); return [c.r,c.g,c.b]; }), 24, .07, 2);
+  L.qc_well = ellipsoid(d.qc_well); L.qc_run = ellipsoid(d.qc_run);
+  // axes through the grand-mean point (origin of the PCA)
+  const s = robustRadius(ex) * 1.1;
+  const ag = new THREE.BufferGeometry(); ag.setAttribute('position', new THREE.Float32BufferAttribute([-s,0,0, s,0,0, 0,-s,0, 0,s,0, 0,0,-s, 0,0,s],3));
+  axLines = new THREE.LineSegments(ag, new THREE.LineBasicMaterial({color:0x8a8a8a, transparent:true, opacity:.5})); scene.add(axLines);
+  axlab.innerHTML = ''; axLabels = d.varpct.map((v,i) => { const el = document.createElement('div'); el.className = 'ax'; el.textContent = `PC${i+1} (${v.toFixed(1)}%)`; axlab.appendChild(el); const p = [0,0,0]; p[i] = s*1.06; return {el, p:new THREE.Vector3(...p)}; });
+  // legend
+  document.getElementById('legend').innerHTML = runs.map(r => `<div><span style="background:${RUNCOL[r]}"></span>run ${r}</div>`).join('');
+  // camera
+  camera.position.set(s*1.7, s*1.2, s*2.1); camera.near = s/200; camera.far = s*50; camera.updateProjectionMatrix(); controls.target.set(0,0,0); controls.update();
+  setMode(mode, true);
+}
+let axLabels = [];
+function robustRadius(x){ const r = []; for (let i=0;i<x.length;i+=3) r.push(Math.hypot(x[i],x[i+1],x[i+2])); r.sort((a,b)=>a-b); return r[Math.floor(r.length*.98)] || 1; }
+
+function setMode(m, instant){
+  mode = m;
+  for (const b of document.querySelectorAll('#modes button')) b.setAttribute('aria-pressed', b.dataset.mode === m);
+  document.getElementById('note').textContent = D ? NOTES[m](D) : '';
+  const tgt = MODES[m], from = {};
+  for (const k of ['elec','well','run']) from[k] = {a:L[k].material.uniforms.uA.value, g:L[k].material.uniforms.uG.value};
+  const eFrom = {qc_well:L.qc_well.scale.x / (L.qc_well.userData.semi[0]||1), qc_run:L.qc_run.scale.x / (L.qc_run.userData.semi[0]||1)};
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches, dur = (instant || reduce) ? 0 : 750, t0 = performance.now();
+  tween = now => {
+    let t = dur ? Math.min(1, (now - t0) / dur) : 1; const e = t<.5 ? 2*t*t : 1 - (-2*t+2)**2/2;
+    for (const k of ['elec','well','run']) { const u = L[k].material.uniforms; u.uA.value = from[k].a + (tgt[k].a - from[k].a)*e; u.uG.value = from[k].g + (tgt[k].g - from[k].g)*e; L[k].visible = u.uA.value > .003; }
+    for (const k of ['qc_well','qc_run']) { const on = tgt.ell === k ? 1 : 0, f = eFrom[k] + (on - eFrom[k])*e, s = L[k].userData.semi;
+      L[k].scale.set(Math.max(s[0]*f,1e-4), Math.max(s[1]*f,1e-4), Math.max(s[2]*f,1e-4)); L[k].visible = f > .002; }
+    if (t >= 1) tween = null;
+  };
+}
+
+async function load(a){
+  age = a;
+  for (const b of document.querySelectorAll('#ages button')) b.setAttribute('aria-pressed', b.dataset.age === a);
+  const st = document.getElementById('status'); st.style.display = 'grid'; st.textContent = 'Loading…';
+  try {
+    if (!cache[a]) {
+      const res = await fetch(`data_${a}.json`); const rd = res.body.getReader(); const parts = []; let got = 0;
+      for (;;) { const {done, value} = await rd.read(); if (done) break; parts.push(value); got += value.length; st.textContent = `Loading… ${(got/1e3).toFixed(0)} KB`; }
+      cache[a] = JSON.parse(new TextDecoder().decode(await new Blob(parts).arrayBuffer()));
+    }
+    D = cache[a]; build(D); st.style.display = 'none';
+  } catch (err) { st.textContent = 'Could not load the data for this age.'; }
+}
+
+function resize(){ const w = view.clientWidth, h = view.clientHeight; renderer.setSize(w, h); camera.aspect = w / Math.max(h,1); camera.updateProjectionMatrix(); }
+const ro = new ResizeObserver(resize); ro.observe(view);
+const v = new THREE.Vector3();
+function frame(now){
+  requestAnimationFrame(frame); if (tween) tween(now); controls.update(); renderer.render(scene, camera);
+  const w = view.clientWidth, h = view.clientHeight;
+  for (const a of axLabels) { v.copy(a.p).project(camera); a.el.style.left = ((v.x+1)/2*w)+'px'; a.el.style.top = ((1-v.y)/2*h)+'px'; a.el.style.display = v.z < 1 ? '' : 'none'; }
+}
+document.getElementById('ages').addEventListener('click', e => { const b = e.target.closest('button'); if (b && b.dataset.age !== age) load(b.dataset.age); });
+document.getElementById('modes').addEventListener('click', e => { const b = e.target.closest('button'); if (b && D) setMode(b.dataset.mode); });
+resize(); requestAnimationFrame(frame); load('late');
+}
+</script>
+</body>
+</html>
